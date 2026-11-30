@@ -182,7 +182,32 @@ def calendar_reasons(today):
 
 
 def log(rows):
-    pd.DataFrame(rows).to_csv(LOG_FILE, mode="a", header=not os.path.exists(LOG_FILE), index=False)
+    new = pd.DataFrame(rows)
+    if os.path.exists(LOG_FILE):
+        new = pd.concat([pd.read_csv(LOG_FILE), new], ignore_index=True)
+    new.to_csv(LOG_FILE, index=False)
+
+
+def own_positions():
+    """Riptide's own shares, replayed from its log, so it never touches shares another
+    bot (like TIDE) holds in the same account. Old rows without a qty column are
+    estimated the way Riptide sized them, and an old sell meant it sold everything."""
+    own = {}
+    if not os.path.exists(LOG_FILE):
+        return own
+    lg = pd.read_csv(LOG_FILE)
+    for _, r in lg.iterrows():
+        sym = r.get("sym")
+        if not isinstance(sym, str) or not sym:
+            continue
+        qty = r.get("qty") if "qty" in lg.columns else np.nan
+        if r.action == "buy":
+            if pd.isna(qty):
+                qty = int(RIPTIDE_DOLLARS // r.price) if r.price and r.price == r.price else 0
+            own[sym] = own.get(sym, 0) + float(qty)
+        elif r.action == "sell":
+            own[sym] = 0.0 if pd.isna(qty) else max(0.0, own.get(sym, 0) - float(qty))
+    return {k: v for k, v in own.items() if v > 1e-9}
 
 
 def record():
@@ -307,9 +332,12 @@ def main():
         print(f"SKIP        cash tomorrow   (quiet day in a {trend_txt}, 2 day RSI {rsi_txt})")
 
     rows = []
+    own = own_positions()
     for sym in dict.fromkeys([UPTREND_FUND, DOWNTREND_FUND]):
         want = sym == target
-        have = sym in held and float(held[sym]["qty"]) > 0
+        broker_qty = float(held[sym]["qty"]) if sym in held else 0.0
+        own_qty = min(own.get(sym, 0.0), broker_qty)    # never more than the account really has
+        have = own_qty > 0
         if want == have:
             if want:
                 rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "hold",
@@ -322,25 +350,29 @@ def main():
         if want:
             shares = int(RIPTIDE_DOLLARS // price)
             if on_close and shares >= 1:
+                bought = float(shares)
                 http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": str(shares), "side": "buy",
                                                         "type": "market", "time_in_force": "cls"})
                 print(f"       will buy {shares} share{'s' if shares > 1 else ''} of {sym} at today's close")
             else:
-                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "notional": f"{RIPTIDE_DOLLARS:.2f}",
+                bought = round(RIPTIDE_DOLLARS / price, 6)
+                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": f"{bought}",
                                                         "side": "buy", "type": "market", "time_in_force": "day"})
                 print(f"       bought about ${RIPTIDE_DOLLARS:.0f} of {sym} now")
             rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "buy", "price": price,
-                         "why": "; ".join(reasons)})
+                         "qty": bought, "why": "; ".join(reasons)})
         else:
-            qty = float(held[sym]["qty"])
+            qty = own_qty                                   # only Riptide's own shares, never TIDE's
             if on_close and qty == int(qty):
                 http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": str(int(qty)), "side": "sell",
                                                         "type": "market", "time_in_force": "cls"})
-                print(f"       will sell all {int(qty)} share{'s' if qty > 1 else ''} of {sym} at today's close")
+                print(f"       will sell Riptide's {int(qty)} share{'s' if qty > 1 else ''} of {sym} at today's close")
             else:
-                http("DELETE", f"{TRADE_URL}/v2/positions/{sym}")
-                print(f"       sold all {sym} now")
-            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "sell", "price": price, "why": ""})
+                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": f"{qty:g}", "side": "sell",
+                                                        "type": "market", "time_in_force": "day"})
+                print(f"       sold Riptide's {qty:g} shares of {sym} now")
+            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "sell", "price": price,
+                         "qty": qty, "why": ""})
     if not rows:
         rows.append({"day": f"{today:%Y-%m-%d}", "sym": "", "action": "cash", "price": np.nan, "why": ""})
     log(rows)
