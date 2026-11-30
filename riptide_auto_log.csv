@@ -14,3 +14,4 @@ day,sym,action,price,why
 2026-11-24,SPY,buy,718.0599975585938,pre holiday
 2026-11-25,SPY,sell,717.5449829101562,
 2026-11-27,SPY,hold,726.6649780273438,"turn of month, last day"
+2026-11-30,SPY,hold,733.5499877929688,"turn of month, early days"
