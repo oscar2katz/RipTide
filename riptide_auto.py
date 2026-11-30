@@ -276,6 +276,16 @@ def main():
                    "Downtrends often mean a bigger selloff, but some are false alarms.")
             send_alert("Riptide CRASH SIGNAL, trend broke", msg)
         print(f"TREND CHANGE  {msg}\n")
+    sma50 = c.rolling(50).mean()
+    below50, was_below50 = c.iloc[-1] < sma50.iloc[-1], c.iloc[-2] < sma50.iloc[-2]
+    if uptrend and below50 and not was_below50:
+        caution = (f"SPY just fell below its 50 day average while still above its 200 day "
+                   f"average ({gap200:+.1%} above). This is an early warning only, no trades change. "
+                   "Most of these are false alarms, the real brake is the 200 day line.")
+        send_alert("Riptide caution, market weakening", caution)
+        print(f"CAUTION  {caution}\n")
+    if uptrend != was_up:
+        pass
     elif uptrend and gap200 < 0.02:
         print(f"Heads up, SPY is only {gap200:.1%} above its 200 day average, close to the crash signal.\n")
     reasons = list(reasons_cal) + (["dip bounce"] if dip else [])
