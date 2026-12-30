@@ -2,9 +2,9 @@
 RIPTIDE AUTO, paper trading the index timing strategy (part of Ocean Outlays)
 
 Run once each trading day, best between about 1:45 and 2:45pm Chicago.
-Before 2:50 it places "market on close" orders, which Alpaca fills by
-itself at exactly the 3:00 close, so you can run it before class and walk
-away. After 2:50 it falls back to buying or selling right away. It works out
+It buys and sells right away, then checks that each order filled. Until
+December 30, 2026 it asked for the closing price instead, but Alpaca's paper
+account often let those orders expire. The strategy did not change. It works out
 whether Riptide should hold SPY and QQQ tomorrow, prints the calls, and
 buys or sells in your Alpaca PAPER account to match. Then it shows how
 Riptide's paper trades have done so far.
@@ -50,6 +50,7 @@ SIGNAL = "SPY"              # signals are read from this
 UPTREND_FUND = "UPRO"       # traded in an uptrend. UPRO is 3x, SSO is 2x
 DOWNTREND_FUND = "SPY"      # traded in a downtrend, the crash switch brake
 RSI_BUY = 10
+RECORD_FROM = "2026-12-31"  # orders before this often never filled, so the record starts fresh here
 LOG_FILE = os.environ.get("RIPTIDE_LOG", "riptide_auto_log.csv")
 
 # phone alerts, optional, through the free ntfy app (ntfy.sh), no account needed.
@@ -189,7 +190,7 @@ def record():
     if not os.path.exists(LOG_FILE):
         return
     lg = pd.read_csv(LOG_FILE)
-    trades = lg[lg.action.isin(["buy", "sell"])]
+    trades = lg[lg.action.isin(["buy", "sell"]) & (lg.day >= RECORD_FROM)]
     results, open_buy = [], {}
     for _, r in trades.iterrows():
         if r.action == "buy":
@@ -203,6 +204,24 @@ def record():
               f"average {res.mean():+.2%} per trade, total about {(1 + res).prod() - 1:+.1%}")
     if open_buy:
         print("Currently holding " + ", ".join(open_buy))
+
+
+def filled(order, sym, side):
+    """Waits up to a minute for an order to fill. Returns the price it got, or None and a phone alert."""
+    order = order or {}
+    for _ in range(20):
+        if order.get("status") == "filled":
+            return float(order["filled_avg_price"])
+        if order.get("status") in ("expired", "canceled", "rejected"):
+            break
+        time.sleep(3)
+        try:
+            order = http("GET", f"{TRADE_URL}/v2/orders/{order['id']}") or order
+        except Exception as e:
+            print(f"       couldn't check the order just now ({e})")
+    print(f"       the {side} order for {sym} has not filled, it says {order.get('status')}")
+    send_alert("Riptide order did NOT fill", f"The {side} order for {sym} says {order.get('status')}. Riptide looks again on the next trading day.")
+    return None
 
 
 def main():
@@ -251,7 +270,6 @@ def main():
     minutes = now_ny.hour * 60 + now_ny.minute            # New York time
     if close_today == 16 * 60 and minutes < 14 * 60 + 45:
         print("Heads up, it's early. Dip calls are most accurate after about 1:45pm Chicago.\n")
-    on_close = minutes < close_today - 10                  # Alpaca takes close orders until 10 minutes before the close
     open_orders = http("GET", f"{TRADE_URL}/v2/orders?status=open") or []
     pending = {o["symbol"] for o in open_orders}
 
@@ -316,31 +334,22 @@ def main():
                              "price": float(prices(sym).iloc[-1]), "why": "; ".join(reasons)})
             continue
         if sym in pending:
-            print(f"       an order for {sym} is already waiting for the close, nothing more to do")
+            print(f"       an order for {sym} is already waiting, nothing more to do")
             continue
         price = float(prices(sym).iloc[-1])
         if want:
-            shares = int(RIPTIDE_DOLLARS // price)
-            if on_close and shares >= 1:
-                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": str(shares), "side": "buy",
-                                                        "type": "market", "time_in_force": "cls"})
-                print(f"       will buy {shares} share{'s' if shares > 1 else ''} of {sym} at today's close")
-            else:
-                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "notional": f"{RIPTIDE_DOLLARS:.2f}",
-                                                        "side": "buy", "type": "market", "time_in_force": "day"})
-                print(f"       bought about ${RIPTIDE_DOLLARS:.0f} of {sym} now")
-            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "buy", "price": price,
+            order = http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "notional": f"{RIPTIDE_DOLLARS:.2f}",
+                                                            "side": "buy", "type": "market", "time_in_force": "day"})
+            got = filled(order, sym, "buy")
+            if got:
+                print(f"       bought about ${RIPTIDE_DOLLARS:.0f} of {sym} at {got:.2f}")
+            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "buy" if got else "unfilled buy", "price": got or price,
                          "why": "; ".join(reasons)})
         else:
-            qty = float(held[sym]["qty"])
-            if on_close and qty == int(qty):
-                http("POST", f"{TRADE_URL}/v2/orders", {"symbol": sym, "qty": str(int(qty)), "side": "sell",
-                                                        "type": "market", "time_in_force": "cls"})
-                print(f"       will sell all {int(qty)} share{'s' if qty > 1 else ''} of {sym} at today's close")
-            else:
-                http("DELETE", f"{TRADE_URL}/v2/positions/{sym}")
-                print(f"       sold all {sym} now")
-            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "sell", "price": price, "why": ""})
+            got = filled(http("DELETE", f"{TRADE_URL}/v2/positions/{sym}"), sym, "sell")
+            if got:
+                print(f"       sold all {sym} at {got:.2f}")
+            rows.append({"day": f"{today:%Y-%m-%d}", "sym": sym, "action": "sell" if got else "unfilled sell", "price": got or price, "why": ""})
     if not rows:
         rows.append({"day": f"{today:%Y-%m-%d}", "sym": "", "action": "cash", "price": np.nan, "why": ""})
     log(rows)
